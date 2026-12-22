@@ -23,9 +23,10 @@ class EncoderWait(unittest.TestCase):
         # Linux x86 has no WFE: model an event-stream wake at 100 us. Keep all
         # production publication, flag/sequence ordering, futex and ring code.
         ring = ring[:a] + r'''
-        static _Atomic unsigned monitor_waits;
+        static _Atomic unsigned monitor_waits, replay_waits;
         static inline uint64_t wait_change(_Atomic uint64_t *a, uint64_t old) {
             if (a == &g_head) atomic_fetch_add(&monitor_waits, 1);
+            if (a == &g_tail) atomic_fetch_add(&replay_waits, 1);
             uint64_t v = atomic_load_explicit(a, memory_order_acquire);
             if (v == old) { struct timespec ts = {0, 100000}; nanosleep(&ts, NULL); }
             return v;
@@ -83,12 +84,25 @@ class EncoderWait(unittest.TestCase):
             rec_done(n);
         }
         int main(void) {
+            assert(atomic_load(&g_replay_spin_ns) == 200000 && atomic_load(&g_consumer_spin_ns) == 200000);
+            set_spin(-1, -1);
+            assert(!atomic_load(&g_replay_spin_ns) && !atomic_load(&g_consumer_spin_ns));
+            set_spin(100001, -1);
+            assert(atomic_load(&g_replay_spin_ns) == 100000000 && atomic_load(&g_consumer_spin_ns) == 100000000);
+            set_spin(0, 100001);
+            assert(!atomic_load(&g_replay_spin_ns) && atomic_load(&g_consumer_spin_ns) == 100000000);
+            set_spin(50, 25);
+            assert(atomic_load(&g_replay_spin_ns) == 50000 && atomic_load(&g_consumer_spin_ns) == 25000);
+            set_spin(200, -1);
+            assert(atomic_load(&g_consumer_spin_ns) == 200000);
             g_ring = malloc(RING); assert(g_ring);
             pthread_t th; assert(!pthread_create(&th, NULL, enc_main, NULL));
             idle();
             // A 200 us deadline cannot turn into 64 event-stream wakes.
             assert(atomic_load(&monitor_waits) <= 4);
-            atomic_store_explicit(&g_spin_ns, 0, memory_order_relaxed);
+            // Only the consumer skips WFE. Replay keeps its own budget.
+            set_spin(50, 0);
+            assert(atomic_load(&g_replay_spin_ns) == 50000 && !atomic_load(&g_consumer_spin_ns));
             unsigned before = atomic_load(&monitor_waits);
             // A record below the normal batch threshold must be forced out by sync.
             record(0); assert(atomic_load(&g_head) == 0);
@@ -98,10 +112,15 @@ class EncoderWait(unittest.TestCase):
             uint64_t seq = 1;
             for (; seq < 500; seq++) record(seq);
             wait_tail(g_ph); idle();
+            // Reverse the override. Replay must never use the consumer's budget.
+            set_spin(0, 200);
+            before = atomic_load(&replay_waits);
+            for (; seq < 700; seq++) { record(seq); wait_tail(g_ph); }
+            assert(atomic_load(&replay_waits) == before);
             // Many transitions between idle, publishing, and producer tail waits.
             g_batch = 0;
             for (; seq < 20000; seq++) {
-                if (!(seq % 97)) atomic_store_explicit(&g_spin_ns, seq % 2 ? 200000 : 0, memory_order_relaxed);
+                if (!(seq % 97)) set_spin(seq % 2 ? 200 : 0, seq % 3 ? 0 : -1);
                 record(seq);
                 if (!(seq % 7)) wait_tail(g_ph);
             }
@@ -122,6 +141,62 @@ class EncoderWait(unittest.TestCase):
             subprocess.run(["cc", "-O2", "-g", "-std=c11", "-Wall", "-Wextra",
                             "-Wno-unused-function", "-Wno-unused-variable", "-Werror",
                             "-pthread", "-fsanitize=address,undefined", str(source), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], timeout=20, check=True)
+
+    @unittest.skipUnless(shutil.which("cc"), "C compiler required")
+    def test_start_reads_both_budgets(self):
+        # vka_enc_start as it is: its switch names, defaults and argument order. Only the switch reader and the bypass checks are stubbed.
+        src = (ROOT / "engine/gfx/vk_android/vka_enc.c").read_text()
+        budgets = src[src.index("static _Atomic uint64_t g_replay_spin_ns"):src.index("static inline int spin_over(")]
+        start = src.index("void vka_enc_start(")
+        start = src[start:src.index("\n}\n", start) + 3]
+        code = r'''
+        #include <assert.h>
+        #include <stdatomic.h>
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <string.h>
+        typedef void *VkCommandBuffer;
+        #define VK_NULL_HANDLE NULL
+        static const char *keys[2]; static double vals[2]; static int nset;
+        static double envf(const char *key, double def) {
+            for (int i = 0; i < nset; i++) if (!strcmp(keys[i], key)) return vals[i];
+            return def;
+        }
+        #define VKA_ENVF(key, def) envf(key, def)
+        #define VKA_ENV(key, def) ((int)VKA_ENVF(key, def))
+        static _Atomic(VkCommandBuffer) g_ecb;
+        static uint32_t g_batch;
+        static _Atomic uint32_t g_tail_every;
+        int vka_gp_active;
+        static void vka_enc_sync(void) {}
+        static int vka_nan_on(void) { return 0; }
+        static int vka_texstats_on(void) { return 0; }
+        static int up(void) { return 1; }
+        ''' + budgets + start + r'''
+        static void check(const char *k0, double v0, const char *k1, double v1, uint64_t replay, uint64_t consumer) {
+            nset = 0;
+            if (k0) { keys[nset] = k0; vals[nset++] = v0; }
+            if (k1) { keys[nset] = k1; vals[nset++] = v1; }
+            static int cb; vka_enc_start(&cb);
+            assert(atomic_load(&g_ecb) == &cb);
+            assert(atomic_load(&g_replay_spin_ns) == replay && atomic_load(&g_consumer_spin_ns) == consumer);
+        }
+        int main(void) {
+            check("DM_VK_ENC_SPIN", 50, "DM_VK_ENC_CONSUMER_SPIN", 25, 50000, 25000);   // each switch sets its own side
+            check(NULL, 0, NULL, 0, 200000, 200000);                                     // unset: 200 us on both sides
+            check("DM_VK_ENC_SPIN", 50, NULL, 0, 50000, 50000);                          // the consumer takes the replay's
+            check("DM_VK_ENC_CONSUMER_SPIN", 0, NULL, 0, 200000, 0);                     // 0 skips WFE on the encoder side only
+            puts("vka_enc_start: switch names, defaults, inheritance and argument order passed");
+            return 0;
+        }
+        '''
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "start.c"
+            binary = Path(tmp) / "start"
+            source.write_text(code)
+            subprocess.run(["cc", "-O2", "-g", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", str(source), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], timeout=20, check=True)
 
 

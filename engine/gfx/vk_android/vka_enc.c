@@ -67,11 +67,20 @@ static inline uint64_t wait_change(_Atomic uint64_t *a, uint64_t old) {
     return v;
 }
 static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-// How long either thread waits with WFE before the futex (DM_VK_ENC_SPIN). The clock is read at every wake, not every so many wakes: with nothing stored to the line, WFE
+// WFE budgets before the futex: the replay thread's (DM_VK_ENC_SPIN) and the encoder's on an empty ring (DM_VK_ENC_CONSUMER_SPIN, unset: the replay's). The clock is read at every wake, not every so many wakes: with nothing stored to the line, WFE
 // returns only at the kernel's event stream tick (10 kHz), so a count of wakes is a count of 100 us ticks. A thread on WFE still runs: it counts as CPU time, keeps its core
 // out of idle and looks busy to the frequency governor
-static _Atomic uint64_t g_spin_ns = 200000;
-static inline int spin_over(uint64_t t0) { return mono_ns() - t0 >= atomic_load_explicit(&g_spin_ns, memory_order_relaxed); }   // checked before each wait: 0 goes straight to the futex
+static _Atomic uint64_t g_replay_spin_ns = 200000, g_consumer_spin_ns = 200000;
+static uint64_t spin_ns(double us) {
+    if (!(us > 0)) return 0;
+    return (uint64_t)(us > 100000 ? 100000 : us) * 1000;
+}
+static void set_spin(double replay, double consumer) {
+    uint64_t ns = spin_ns(replay);
+    atomic_store_explicit(&g_replay_spin_ns, ns, memory_order_relaxed);
+    atomic_store_explicit(&g_consumer_spin_ns, consumer >= 0 ? spin_ns(consumer) : ns, memory_order_relaxed);
+}
+static inline int spin_over(uint64_t t0, const _Atomic uint64_t *budget) { return mono_ns() - t0 >= atomic_load_explicit(budget, memory_order_relaxed); }   // checked before each wait: 0 goes straight to the futex
 
 // The producer waits until the consumer's tail reaches at least `want` (spinning a little, then on the futex)
 static inline void flush_pub(void);
@@ -79,7 +88,7 @@ static void wait_tail(uint64_t want) {
     flush_pub();   // what it waits for must be handed over
     for (uint64_t t0_ = mono_ns();;) {   // the encoder is usually close behind: wait on its tail for a short while
         uint64_t t = atomic_load_explicit(&g_tail, memory_order_acquire); if (t >= want) return;
-        if (spin_over(t0_)) break;
+        if (spin_over(t0_, &g_replay_spin_ns)) break;
         wait_change(&g_tail, t);
     }
     g_n_waits++; uint64_t t0 = mono_ns();
@@ -456,7 +465,7 @@ static void *enc_main(void *arg) {
             // Empty: spin while the replay thread is recording (its next call comes within microseconds), then sleep until a call comes
             for (uint64_t t0 = mono_ns();;) {
                 h = atomic_load_explicit(&g_head, memory_order_acquire); if (h != t) break;
-                if (spin_over(t0)) break;
+                if (spin_over(t0, &g_consumer_spin_ns)) break;
                 wait_change(&g_head, t);
             }
             if (h == t) {
@@ -518,7 +527,7 @@ void vka_enc_start(VkCommandBuffer cb) {
     extern int vka_gp_active;
     if (!VKA_ENV("DM_VK_ENC", 1) || vka_gp_active || vka_nan_on() || vka_texstats_on() || !up()) { atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     { int bt = VKA_ENV("DM_VK_ENC_BATCH", 4096); g_batch = bt < 0 ? 0 : bt > (1 << 20) ? (1 << 20) : (uint32_t)bt; }   // live: from this submission
-    { int us = VKA_ENV("DM_VK_ENC_SPIN", 200); atomic_store_explicit(&g_spin_ns, (uint64_t)(us < 0 ? 0 : us > 100000 ? 100000 : us) * 1000, memory_order_relaxed); }   // live: from this submission
+    set_spin(VKA_ENVF("DM_VK_ENC_SPIN", 200), VKA_ENVF("DM_VK_ENC_CONSUMER_SPIN", -1));   // live: from this submission
     { int tb = VKA_ENV("DM_VK_ENC_TAIL", 16384); atomic_store_explicit(&g_tail_every, tb <= 0 ? 0 : tb > (1 << 20) ? (1u << 20) : (uint32_t)tb, memory_order_relaxed); }   // live: from this submission
     atomic_store(&g_ecb, cb);
 }
