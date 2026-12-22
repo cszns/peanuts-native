@@ -169,6 +169,7 @@ class EncoderWait(unittest.TestCase):
         static uint32_t g_batch;
         static _Atomic uint32_t g_tail_every;
         int vka_gp_active;
+        static void coal_config(int kb, uint32_t batch) { assert(kb == 0 && batch == 4096); }
         static void vka_enc_sync(void) {}
         static int vka_nan_on(void) { return 0; }
         static int vka_texstats_on(void) { return 0; }

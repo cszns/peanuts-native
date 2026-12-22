@@ -1907,6 +1907,16 @@ On the Retroid Pocket Flip 2, PurpleVK T30 (`git-62ac221a33`) reports a 33.11 ns
 - **Cost:** recording takes longer with the short wait: 8.7 → 10.0 ms a frame at 4,776 draws, 4.8 → 5.9 ms at 1,368. It stays at 9.9-10.1 ms with waits of 500, 1000 and 2000 us, so sleeping in the middle of a recording is not the cause; the lower clock above fits, though that was not isolated. More `[longframe]` lines come of it (about 230 → 317 in 7 minutes) but they are 30 fps frames just over 33 ms: frames over 35 ms stayed at 1-3 and dropped frames at 0.83 % in every phase.
 - **Open:** a frame limited by its recording has not been compared, nor a run without the Pulse limits.
 
+
+### Coalescing command encoder wake attempts on the Vulkan replay
+
+- **Symptom:** (Android) with a short `DM_VK_ENC_CONSUMER_SPIN`, the replay thread can make a futex wake attempt for almost every encoder batch.
+- **Cause:** the encoder can drain a batch before the replay fills the next one and set its sleep flag again. It can also see new work before entering the kernel.
+- **Fix (off by default, untested on a phone):** `DM_VK_ENC_COALESCE=<KB>` lets `publish` defer the wake while pending bytes stay below the threshold. Every batch still publishes its head. A sync, stop, part switch or wait for ring space forces publication and releases any hold, even at an exact batch boundary.
+  Only a full sync that finds the held batch still pending and confirms an unblock adjusts the size. Time runs from before the flush through the drain, including WFE. Above 100 us the size halves down to the batch size (one byte for a zero batch). Below 20 us it doubles up to the configured limit. At the floor no batch can be held, so the size stays there until a setting change allows holds again. A stop drains by sync. Empty starts, unheld drains, part switches and ring-space waits supply no feedback.
+  In `vka_enc_stats`, wake decisions count requests before exchanging the sleep flag. Wake attempts count actual encoder futex wake calls. Confirmed unblocks count tasks the kernel reports waking. Deferred hand-offs count skipped attempts. The reported size is a snapshot and the replay wait statistic covers only the slow path after spin. A timed-out wait with deliberately held work does not trigger the lost-wake warning. See `packer/tests/test_vk_encoder_coalesce.py`.
+- **Found on:** [Red Dead Redemption](../../games/01007820196A6000/README.md) on a Snapdragon 8 Gen 3 tablet (Adreno 750, Turnip) with consumer spin 0. An earlier implementation recorded fewer wake decisions with 64 KB enabled in two different scenes, one run per setting. Those counters cannot establish actual unblocks, CPU savings, frame time or power effects.
+
 ### Game barriers ending the draw pass on the Vulkan replay
 
 - **Symptom:** (Android) more render passes a frame than the game's render target changes explain (the replay statistics' `render passes` and `full barriers`; DKB's level ~100 passes and ~265 full barriers a frame); on a tiler each pass end stores every attachment and the reopening pass loads it again.

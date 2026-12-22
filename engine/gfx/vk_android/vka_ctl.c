@@ -80,6 +80,7 @@ static const char *const g_live[] = {"DM_VK_TABLE_PREMAKE", /* a table's first t
                                      "DM_VK_NDSR", "DM_VK_NDSR_SHARP", "DM_VK_NDSR_INPUT", "DM_VK_PRESENT_NEAREST", "DM_VK_CRT", "DM_VK_CRT_LINES", /* the CRT filter (vka_present.c crt_copy) */
                                      "DM_VK_PRESENT_SGSR", /* SGSR 1 as the present's scaling step (vka_present.c sgsr_copy) */
                                      "DM_VK_ENC_CONSUMER_SPIN", /* the encoder's own wait on an empty ring (vka_enc.c set_spin) */
+                                     "DM_VK_ENC_COALESCE", /* defer encoder wake attempts between batches (vka_enc.c publish) */
                                      "DM_VK_PICTURE_ASPECT", "DM_VK_SWAP_RB", /* the present (vka_present.c) */ "DM_VK_SKIP_FS", "DM_VK_BISECT", "DM_VK_BIND_LOG", "DM_VK_DRAW_SKIP_KEY",
                                      "DM_VK_DISPATCH_SKIP", "DM_VK_DISPATCH_SKIP_KEY", "DM_VK_PEEK_DUMP", /* the draw and dispatch diagnostics (vka_draw.c) */
                                      "DM_PROBE_LIVE", "DM_PROBE_WATCH", /* with DM_DEVTOOLS=1 (probe.c probe_live) */ "DM_DRS", /* the next decision (probe.c drs_clamp) */

@@ -59,7 +59,7 @@ typedef struct { uint32_t id, size; } hdr;   // size: the whole record, 8-byte m
 #define A8(n) (((size_t)(n) + 7) & ~(size_t)7)
 
 static long fwait(_Atomic uint32_t *a, uint32_t v) { struct timespec t = {1, 0}; return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_PRIVATE, v, &t, NULL, 0); }   // (bounded: the waits check again)   // (bounded: the waits check again)
-static void fwake(_Atomic uint32_t *a) { syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static long fwake(_Atomic uint32_t *a) { return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
 // Waits (low power) until *a may have changed from old: the exclusive monitor on its cache line wakes WFE when another core writes it (the event stream bounds the wait)
 static inline uint64_t wait_change(_Atomic uint64_t *a, uint64_t old) {
     uint64_t v; __asm__ volatile("ldaxr %0, [%1]" : "=r"(v) : "r"(a) : "memory");
@@ -83,7 +83,7 @@ static void set_spin(double replay, double consumer) {
 static inline int spin_over(uint64_t t0, const _Atomic uint64_t *budget) { return mono_ns() - t0 >= atomic_load_explicit(budget, memory_order_relaxed); }   // checked before each wait: 0 goes straight to the futex
 
 // The producer waits until the consumer's tail reaches at least `want` (spinning a little, then on the futex)
-static inline void flush_pub(void);
+static inline int flush_pub(void);
 static void wait_tail(uint64_t want) {
     flush_pub();   // what it waits for must be handed over
     for (uint64_t t0_ = mono_ns();;) {   // the encoder is usually close behind: wait on its tail for a short while
@@ -108,10 +108,31 @@ static void wait_tail(uint64_t want) {
     atomic_store(&g_pwait, 0);
     { uint64_t w = mono_ns() - t0; g_wait_ns += w; atomic_fetch_add_explicit(&g_wait_all, w, memory_order_relaxed); }
 }
-static inline void publish(void) {
+// DM_VK_ENC_COALESCE=<KB> (live, default 0). Every batch publishes the head. Only the futex wake may be deferred, and only until
+// g_coal_cur bytes are pending. A forced flush always honours a pending hold, even with no new bytes. Only a full synchronous
+// drain can adjust the size. Part switches and waits for ring space discard their own flush result.
+enum { COAL_WAIT_HI = 100000, COAL_WAIT_LO = 20000 };   // ns
+static uint64_t g_coal_cfg, g_coal_cur;     // bytes configured and now (0 = no deferral)
+static int g_coal_held;                     // producer deferred a wake for the last published head
+static _Atomic int g_coal_hold;             // g_coal_held for the encoder's timeout line: a timed-out sleep with calls held back is no lost wake-up
+static uint64_t g_n_decisions, g_n_attempts, g_n_unblocks, g_n_coal;   // producer only, per statistics interval
+static inline void coal_clear(void) { if (g_coal_held) { g_coal_held = 0; atomic_store_explicit(&g_coal_hold, 0, memory_order_relaxed); } }
+static inline int publish(int force) {   // returns 1 only if the kernel unblocked the encoder
     atomic_store(&g_head, g_ph);
     atomic_thread_fence(memory_order_seq_cst);   // the head before the encoder's sleep flag is read
-    if (atomic_load(&g_csleep) && atomic_exchange(&g_csleep, 0)) { atomic_fetch_add(&g_cseq, 1); fwake(&g_cseq); }   // one wake a sleep (clearing a flag of the encoder's next sleep is safe: it read the sequence before setting it, and the bump follows)
+    if (!atomic_load(&g_csleep)) { coal_clear(); return 0; }   // awake, or yet to recheck the head
+    if (!force && g_coal_cur && g_ph - atomic_load_explicit(&g_tail, memory_order_acquire) < g_coal_cur) {   // left asleep; the flag stays set, so a flush wakes it
+        g_n_coal++; if (!g_coal_held) { g_coal_held = 1; atomic_store_explicit(&g_coal_hold, 1, memory_order_relaxed); }
+        return 0;
+    }
+    g_n_decisions++;
+    coal_clear();
+    if (!atomic_exchange(&g_csleep, 0)) return 0;
+    atomic_fetch_add(&g_cseq, 1);   // the encoder read the sequence before setting its flag
+    g_n_attempts++;
+    if (fwake(&g_cseq) != 1) return 0;   // the encoder can see the new sequence before entering the kernel
+    g_n_unblocks++;
+    return 1;
 }
 // Room for a record of n bytes (8-byte multiple), contiguous in the ring
 static void *rec_alloc(uint32_t id, size_t n) {
@@ -132,8 +153,24 @@ static void *rec_alloc(uint32_t id, size_t n) {
 static uint64_t g_pub;        // the head published last
 static uint32_t g_batch = 4096;
 static uint64_t g_n_total;   // every call recorded, never reset (vka_enc_total: the instanced runs' "nothing recorded in between")
-static inline void rec_done(size_t n) { g_ph += n; g_n_calls++; g_n_total++; if (g_ph - g_pub >= g_batch) { g_pub = g_ph; publish(); } }
-static inline void flush_pub(void) { if (g_pub != g_ph) { g_pub = g_ph; publish(); } }
+static inline void rec_done(size_t n) { g_ph += n; g_n_calls++; g_n_total++; if (g_ph - g_pub >= g_batch) { g_pub = g_ph; publish(0); } }
+static inline int flush_pub(void) {
+    if (g_pub == g_ph && !g_coal_held) return 0;
+    g_pub = g_ph;
+    return publish(1);
+}
+// At most one eighth of the ring. At or below the batch size no hand-off can be held.
+static void coal_config(int kb, uint32_t batch) {
+    uint64_t c = kb <= 0 ? 0 : (uint64_t)(kb > 1024 ? 1024 : kb) * 1024;
+    if (c != g_coal_cfg) g_coal_cfg = g_coal_cur = c;
+    if (g_coal_cur < batch && g_coal_cfg) g_coal_cur = g_coal_cfg < batch ? g_coal_cfg : batch;
+}
+static void coal_adapt(uint64_t wait_ns, uint32_t batch) {
+    if (!g_coal_cfg) return;
+    uint64_t floor = batch ? batch : 1;
+    if (wait_ns > COAL_WAIT_HI) { g_coal_cur /= 2; if (g_coal_cur < floor) g_coal_cur = floor; }
+    else if (wait_ns < COAL_WAIT_LO && g_coal_cur < g_coal_cfg) { g_coal_cur *= 2; if (g_coal_cur > g_coal_cfg) g_coal_cur = g_coal_cfg; }
+}
 
 // ---------- The records: each holds the call's arguments, pointers aimed at copies inside the record ----------
 #define CB_FIELD hdr h; VkCommandBuffer cb;
@@ -472,7 +509,7 @@ static void *enc_main(void *arg) {
                 uint32_t s = atomic_load(&g_cseq);   // (an event count, as wait_tail's)
                 atomic_store(&g_csleep, 1);
                 atomic_thread_fence(memory_order_seq_cst);
-                if (atomic_load(&g_head) == t && fwait(&g_cseq, s) && errno == ETIMEDOUT && atomic_load(&g_head) != t) {
+                if (atomic_load(&g_head) == t && fwait(&g_cseq, s) && errno == ETIMEDOUT && atomic_load(&g_head) != t && !atomic_load_explicit(&g_coal_hold, memory_order_relaxed)) {   // (calls held back by DM_VK_ENC_COALESCE: not lost, a flush wakes it)
                     static _Atomic int nr; if (atomic_fetch_add(&nr, 1) < 8) VRED("command encoder: woke by its timeout with calls waiting (head %llu, tail %llu, sleep flag %d)", (unsigned long long)atomic_load(&g_head), (unsigned long long)t, atomic_load(&g_csleep)); }
                 atomic_store(&g_csleep, 0);
                 continue;
@@ -518,8 +555,12 @@ static int up(void) {
     return 1;
 }
 void vka_enc_sync(void) {
-    flush_pub();
+    // A timeout can drain the held batch before this sync. Check its published end before adding any partial batch.
+    int pending = g_coal_held && atomic_load_explicit(&g_tail, memory_order_acquire) < g_pub;
+    uint64_t t0 = pending ? mono_ns() : 0;
+    int unblocked = flush_pub();   // unconditional, even at an exact batch boundary
     if (g_ph != atomic_load_explicit(&g_tail, memory_order_acquire)) wait_tail(g_ph);
+    if (pending && unblocked) coal_adapt(mono_ns() - t0, g_batch);   // includes this wake, WFE and any futex wait
 }
 // The replay thread starts recording cb (after vkBeginCommandBuffer): its calls go through the ring when DM_VK_ENC is on
 void vka_enc_start(VkCommandBuffer cb) {
@@ -528,6 +569,7 @@ void vka_enc_start(VkCommandBuffer cb) {
     if (!VKA_ENV("DM_VK_ENC", 1) || vka_gp_active || vka_nan_on() || vka_texstats_on() || !up()) { atomic_store(&g_ecb, VK_NULL_HANDLE); return; }
     { int bt = VKA_ENV("DM_VK_ENC_BATCH", 4096); g_batch = bt < 0 ? 0 : bt > (1 << 20) ? (1 << 20) : (uint32_t)bt; }   // live: from this submission
     set_spin(VKA_ENVF("DM_VK_ENC_SPIN", 200), VKA_ENVF("DM_VK_ENC_CONSUMER_SPIN", -1));   // live: from this submission
+    coal_config(VKA_ENV("DM_VK_ENC_COALESCE", 0), g_batch);   // live: from this submission (the sync above left nothing held)
     { int tb = VKA_ENV("DM_VK_ENC_TAIL", 16384); atomic_store_explicit(&g_tail_every, tb <= 0 ? 0 : tb > (1 << 20) ? (1u << 20) : (uint32_t)tb, memory_order_relaxed); }   // live: from this submission
     atomic_store(&g_ecb, cb);
 }
@@ -573,7 +615,10 @@ void vka_enc_pace(char *b, size_t n, double frames) {
 }
 void vka_enc_stats(char *b, size_t n, double frames) {   // per frame
     if (!g_n_calls || frames <= 0) { if (n) b[0] = 0; return; }
-    snprintf(b, n, "command encoder per frame: %.0f calls (%.0f made directly to keep order), busy %.2f ms; the replay thread waited %.2f ms (%.1f times)", g_n_calls / frames, g_n_direct / frames,
-             atomic_exchange(&g_busy_ns, 0) / 1e6 / frames, g_wait_ns / 1e6 / frames, g_n_waits / frames);
-    g_n_calls = g_n_direct = g_n_waits = g_wait_ns = 0;
+    int o = snprintf(b, n, "command encoder per frame: %.0f calls (%.0f made directly to keep order), busy %.2f ms; the replay thread waited %.2f ms (%.1f times); encoder wake decisions %.1f, wake attempts %.1f, confirmed unblocks %.1f",
+             g_n_calls / frames, g_n_direct / frames, atomic_exchange(&g_busy_ns, 0) / 1e6 / frames, g_wait_ns / 1e6 / frames, g_n_waits / frames,
+             g_n_decisions / frames, g_n_attempts / frames, g_n_unblocks / frames);
+    if (g_coal_cfg && o > 0 && (size_t)o < n) snprintf(b + o, n - (size_t)o, ", %.1f deferred hand-offs (DM_VK_ENC_COALESCE %llu of %llu KB)", g_n_coal / frames,
+                                                       (unsigned long long)(g_coal_cur / 1024), (unsigned long long)(g_coal_cfg / 1024));
+    g_n_calls = g_n_direct = g_n_waits = g_wait_ns = g_n_decisions = g_n_attempts = g_n_unblocks = g_n_coal = 0;
 }
